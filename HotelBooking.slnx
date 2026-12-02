@@ -1,0 +1,7 @@
+<Solution>
+  <Folder Name="/Tools/">
+    <File Path="Measure.cs" />
+  </Folder>
+  <Project Path="HotelBooking.Tests/HotelBooking.Tests.csproj" />
+  <Project Path="HotelBooking/HotelBooking.csproj" />
+</Solution>
