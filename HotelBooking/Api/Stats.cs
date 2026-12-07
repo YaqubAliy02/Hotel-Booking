@@ -1,5 +1,7 @@
-﻿using HotelBooking.Reservations;
+﻿using HotelBooking.Notifications;
+using HotelBooking.Reservations;
 using HotelBooking.Rooms;
+using System.Collections;
 
 namespace HotelBooking.Api;
 
@@ -20,6 +22,18 @@ public class Stats
         databaseQueries = Interlocked.Read(ref _databaseQueries),
         cacheHits = Interlocked.Read(ref _cacheHits),
         cacheMisses = Interlocked.Read(ref _cacheMisses),
+    };
+
+    public object Answer(NotificationCounts queue) => new
+    {
+        searches = Interlocked.Read(ref _searches),
+        databaseQueries = Interlocked.Read(ref _databaseQueries),
+        cacheHits = Interlocked.Read(ref _cacheHits),
+        cacheMisses = Interlocked.Read(ref _cacheMisses),
+        notificationsAccepted = queue.Accepted,
+        notificationsRejected = queue.Rejected,
+        notificationsCompleted = queue.Completed,
+        notificationsQueued = queue.Queued,
     };
 }
 

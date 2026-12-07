@@ -11,6 +11,7 @@ using HotelBooking.Rooms;
 using HotelBooking.Rooms.Internal;
 using Microsoft.EntityFrameworkCore;
 using StackExchange.Redis;
+using System.Globalization;
 
 var r7 = new Room("R7", "Standard");
 var r8 = new Room("R8", "Deluxe");
@@ -37,7 +38,15 @@ void RunApi()
 
     var rooms = new PostgresRoomCatalog(app.Services.GetRequiredService<IDbContextFactory<RoomsDb>>()).All();
     var databases = app.Services.GetRequiredService<IDbContextFactory<ReservationsDb>>();
-    var email = new EmailNotificationSender();
+    // P10 Step 1: as slow as a real mail server when HOTEL_EMAIL_SECONDS is set (e.g. 1).
+    var emailSeconds = double.Parse(Environment.GetEnvironmentVariable("HOTEL_EMAIL_SECONDS") ?? "0", CultureInfo.InvariantCulture);
+    var email = new EmailNotificationSender(emailSeconds);
+    // P10 Step 2: the booking hands the email to a queue; a background worker sends it.
+    var notifications = new QueuedNotificationSender(
+        email,
+        int.Parse(Environment.GetEnvironmentVariable("HOTEL_QUEUE_CAPACITY") ?? "10"),
+        int.Parse(Environment.GetEnvironmentVariable("HOTEL_WORKERS") ?? "1"));
+
     var stats = new Stats();
     // Connect stops here if Redis is not running.
     var redis = ConnectionMultiplexer.Connect($"localhost:{Environment.GetEnvironmentVariable("HOTEL_REDIS_PORT") ?? "6379"}");
@@ -50,12 +59,24 @@ void RunApi()
     {
         using var db = databases.CreateDbContext();
         var store = new PostgresReservationStore(db, rooms);
-        var result = work(new BookingService(rooms, new CountingReservationStore(store, stats), email, slowStepMs));
+        var result = work(new BookingService(rooms, new CountingReservationStore(store, stats), notifications, slowStepMs));
         store.SaveChanges();
         return result;
     }
 
-    HotelApi.Map(app, rooms, UnitOfWork, stats, cache);
+    HotelApi.Map(app, rooms, UnitOfWork, stats, cache, notifications);
+
+    // P10 Step 6: drain the queue before the worker stops, so a polite shutdown owes nobody an email.
+    // HOTEL_DRAIN=0 stops without draining, to see what is left behind.
+    var drain = Environment.GetEnvironmentVariable("HOTEL_DRAIN") != "0";
+    app.Lifetime.ApplicationStopping.Register(() =>
+    {
+        Console.WriteLine($"Stopping with {notifications.Counts()}");
+        Console.WriteLine(drain ? "Draining the notification queue..." : "(no drain)");
+        notifications.Close(drain);
+        Console.WriteLine($"Notification worker stopped. {notifications.Counts()}");
+    });
+
     // Step 4 starts a second instance with HOTEL_PORT=5081, against the same database.
     app.Run($"http://localhost:{Environment.GetEnvironmentVariable("HOTEL_PORT") ?? "5080"}");
 }

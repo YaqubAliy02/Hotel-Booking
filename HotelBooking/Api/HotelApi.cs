@@ -1,6 +1,7 @@
 ﻿using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using HotelBooking.Notifications;
 using HotelBooking.Reservations;
 using HotelBooking.Rooms;
 
@@ -29,10 +30,10 @@ public static class HotelApi
         _ => Problem(400, "InvalidDates", "checkOut must be after checkIn."),
     };
 
-    public static void Map(WebApplication app, IReadOnlyList<Room> rooms, UnitOfWork unitOfWork, Stats stats, AvailabilityCache cache)
+    public static void Map(WebApplication app, IReadOnlyList<Room> rooms, UnitOfWork unitOfWork, Stats stats, AvailabilityCache cache, ICountingNotificationSender? notifications = null)
     {
         app.MapGet("/openapi.yaml", () => Results.Text(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "openapi.yaml")), "application/yaml"));
-        app.MapGet("/stats", () => Results.Json(stats.Answer()));
+        app.MapGet("/stats", () => Results.Json(notifications is null ? stats.Answer() : stats.Answer(notifications.Counts())));
         app.MapGet("/rooms/availability", (string? checkIn, string? checkOut, string? limit, string? after) =>
         {
             if (ParseDate(checkIn) is not { } start || ParseDate(checkOut) is not { } end) return Problem(400, "InvalidDates", DateDetail);

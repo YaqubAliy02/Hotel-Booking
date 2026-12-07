@@ -3,6 +3,7 @@ using HotelBooking.Notifications.Internal;
 using HotelBooking.Reservations;
 using HotelBooking.Reservations.Internal;
 using HotelBooking.Rooms;
+using System.Diagnostics;
 
 public class BookingServiceTests
 {
@@ -104,4 +105,63 @@ public class BookingServiceTests
         service.Reserve(Maya, R7, Nov(12, 14));
         Assert.Equal(1, sms.Sent);
     }
+
+    // ---------------------------------------------------------------- P10
+    private static Confirmation AConfirmation(int number) =>
+        new($"R{101 + number}", "guest@example.com", "R7", new DateOnly(2026, 12, 1), new DateOnly(2026, 12, 2));
+
+    [Fact]
+    public void A_booking_does_not_wait_for_a_slow_confirmation()
+    {
+        // The whole point of the queue: a one-second email must not cost the guest a second.
+        var slow = new EmailNotificationSender(sendSeconds: 1);
+        var notifications = new QueuedNotificationSender(slow, capacity: 10, workers: 1);
+
+        var watch = Stopwatch.StartNew();
+        notifications.SendConfirmation(AConfirmation(1));
+        watch.Stop();
+
+        Assert.True(watch.ElapsedMilliseconds < 100, "handing the email to the queue must be immediate");
+        Assert.Equal(0, slow.Sent);
+        Assert.Equal(1, notifications.Counts().Accepted);
+        notifications.Close(drain: false);
+    }
+
+    [Fact]
+    public void A_burst_larger_than_the_bound_is_refused_and_counted()
+    {
+        // Thirty confirmations into a queue of ten. The exact split depends on whether the worker
+        // got a turn during the burst, which differs between runtimes, so what is asserted is what
+        // the bound promises rather than a number.
+        var notifications = new QueuedNotificationSender(new EmailNotificationSender(sendSeconds: 1), capacity: 10, workers: 1);
+
+        for (var number = 0; number < 30; number++) notifications.SendConfirmation(AConfirmation(number));
+
+        var counts = notifications.Counts();
+        Assert.Equal(30, counts.Accepted + counts.Rejected);
+        Assert.True(counts.Queued <= 10, "the queue never grows past its bound");
+        Assert.True(counts.Rejected > 0, "and the bound really did refuse some");
+        // Not an equality: a worker may be part-way through sending one job, so it is neither
+        // queued nor completed yet. At most one per worker can be in flight.
+        var inFlight = counts.Accepted - counts.Completed - counts.Queued;
+        Assert.InRange(inFlight, 0, 1);
+        notifications.Close(drain: false);
+    }
+
+    [Fact]
+    public void A_drained_shutdown_finishes_everything_it_accepted()
+    {
+        var slow = new EmailNotificationSender(sendSeconds: 0.02);
+        var notifications = new QueuedNotificationSender(slow, capacity: 10, workers: 1);
+        for (var number = 0; number < 10; number++) notifications.SendConfirmation(AConfirmation(number));
+
+        notifications.Close(drain: true);
+
+        var counts = notifications.Counts();
+        Assert.Equal(10, counts.Accepted);
+        Assert.Equal(10, counts.Completed);
+        Assert.Equal(0, counts.Queued);
+        Assert.Equal(10, slow.Sent);
+    }
+
 }

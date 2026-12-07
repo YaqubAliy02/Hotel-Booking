@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/Tools/">
+    <File Path="Burst.cs" />
     <File Path="Measure.cs" />
   </Folder>
   <Project Path="HotelBooking.Tests/HotelBooking.Tests.csproj" />

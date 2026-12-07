@@ -169,3 +169,21 @@ search can be up to 30 seconds behind, but it can never decide who gets a room.
 - The decision and its costs are in adr-002-cache-availability.md.
 - Open question for P09: searches no longer load the database, bookings now decide its limit, and two bookings for R7 at
   exactly the same moment can still both pass the check (the race from P03).
+
+# P10 design notes
+
+## Concurrency model
+The work: send one confirmation email after the booking is saved. The request causes it but does not own it, nobody
+waits for it, it is one stage, it needs a limit, and it shares no mutable state except the queue itself.
+
+- Rejected: actor. It would serialise work per room, but the booking rule already lives in the database (ADR-003) and
+  the email needs no per-room ordering.
+- Rejected: reactive pipeline. There is only one stage, so protocol-level backpressure between stages has nothing to connect.
+- Rejected: fork-join. The email is not a part of the booking, and nobody waits for it to finish.
+- Rejected: structured concurrency. It keeps work inside the scope that started it, and this work must outlive the request.
+- Rejected: software transactional memory. There is no shared in-memory state to compose; the queue is the only shared
+  thing and it is already thread-safe.
+- Kept: a bounded in-memory queue with one worker and counted rejections, because it is the simplest shape that takes
+  the email out of the request and still has a limit.
+- It still cannot survive the process dying: `kill -9` or a crash loses every queued confirmation without a trace
+  (the transactional outbox, P17, fixes that).
