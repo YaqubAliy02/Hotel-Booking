@@ -1,9 +1,8 @@
 ﻿// HotelBooking.Tests/ApiTests.cs
 // The four API tests: HTTP in, HTTP out, with the reservations in a list.
 // Run them with the other tests from the hotel-booking folder:  dotnet test HotelBooking.Tests
-using System.Net;
-using System.Net.Http.Json;
 using HotelBooking.Api;
+using HotelBooking.Exceptions;
 using HotelBooking.Notifications.Internal;
 using HotelBooking.Reservations;
 using HotelBooking.Reservations.Internal;
@@ -11,6 +10,8 @@ using HotelBooking.Rooms;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
+using System.Net;
+using System.Net.Http.Json;
 
 namespace HotelBooking.Tests;
 
@@ -33,18 +34,20 @@ public class ApiTests
         public void Increment(string key) => _values[key] = (int.Parse(_values.GetValueOrDefault(key, "0")) + 1).ToString();
     }
 
-    // The web app with the in-memory store, on ASP.NET Core's test server: the client sends requests without a network.
-    private static async Task<HttpClient> NewClient()
+    private static async Task<HttpClient> NewClient() => (await NewClientWithStore()).Client;
+
+    private static async Task<(HttpClient Client, InMemoryReservationStore Store)> NewClientWithStore(int slowStepMs = 0)
     {
         var stats = new Stats();
-
-        var service = new BookingService(Rooms, new CountingReservationStore(new InMemoryReservationStore(), stats), new EmailNotificationSender());
+        var store = new InMemoryReservationStore();
+        var service = new BookingService(Rooms, new CountingReservationStore(store, stats), new EmailNotificationSender(), slowStepMs);
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         var app = builder.Build();
         HotelApi.Map(app, Rooms, work => work(service), stats, new AvailabilityCache(new InMemoryKeyValueStore())); // a list in memory has nothing to save at the end of a request
         await app.StartAsync();
-        return app.GetTestClient();
+
+        return (app.GetTestClient(), store);
     }
 
     private static async Task<string?> Title(HttpResponseMessage response) =>
@@ -111,4 +114,35 @@ public class ApiTests
         Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync("/reservations/R101")).StatusCode);
         Assert.Equal(BothFree, await client.GetStringAsync(Search));
     }
+
+    [Fact]
+    public async Task Two_bookings_at_the_same_moment_give_the_room_one_reservation()
+    {
+        // Step 1's race, as a test. Both requests pass the pre-check; only one may be saved.
+        var (client, store) = await NewClientWithStore(slowStepMs: 300);
+        var sameStay = new { guestName = "Omar", guestEmail = "omar@example.com", room = "R7", checkIn = "2026-11-12", checkOut = "2026-11-14" };
+
+        // Started together, awaited together: Omar's check runs while Maya is still in the gap.
+        var maya = client.PostAsJsonAsync("/reservations", Maya);
+        var omar = client.PostAsJsonAsync("/reservations", sameStay);
+        var answers = await Task.WhenAll(maya, omar);
+
+        Assert.Equal([HttpStatusCode.Created, HttpStatusCode.Conflict], answers.Select(answer => answer.StatusCode).OrderBy(code => code));
+        Assert.Equal(1, store.CountConfirmed(Rooms[0], new DateRange(new DateOnly(2026, 11, 12), new DateOnly(2026, 11, 14))));
+    }
+
+    [Fact]
+    public void The_store_refuses_an_overlapping_save_even_without_the_pre_check()
+    {
+        // Nothing calls HasOverlap here: Save itself must refuse.
+        var store = new InMemoryReservationStore();
+        var stay = new DateRange(new DateOnly(2026, 11, 12), new DateOnly(2026, 11, 14));
+        store.Save(new Reservation("R101", new Guest("Maya", "maya@example.com"), Rooms[0], stay));
+
+        var overlapping = new Reservation("R102", new Guest("Omar", "omar@example.com"), Rooms[0],
+            new DateRange(new DateOnly(2026, 11, 13), new DateOnly(2026, 11, 15)));
+        Assert.Throws<OverlapRejectedException>(() => store.Save(overlapping));
+        Assert.Equal(1, store.CountConfirmed(Rooms[0], stay));
+    }
+
 }

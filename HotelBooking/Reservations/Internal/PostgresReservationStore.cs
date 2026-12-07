@@ -1,6 +1,8 @@
 ﻿// HotelBooking/Reservations/Internal/PostgresReservationStore.cs
+using HotelBooking.Exceptions;
 using HotelBooking.Rooms;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace HotelBooking.Reservations.Internal;
 
@@ -38,15 +40,23 @@ public class ReservationsDb(DbContextOptions<ReservationsDb> options) : DbContex
 // the reservations it hands out, and SaveChanges writes their changes.
 public class PostgresReservationStore(ReservationsDb db, IReadOnlyList<Room> rooms) : IReservationStore
 {
+    private const string NoOverlapConstraint = "reservations_no_overlap";
+    private const string ExclusionViolation = "23P01";
+
     private readonly List<(ReservationRow Row, Reservation Reservation)> loaded = [];
 
     public int Count => db.Reservations.Count();
 
     public bool HasOverlap(Room room, DateRange stay) => Confirmed(room, stay).Any();
 
+    public string NextReservationId()
+    {
+        return $"R{db.Database.SqlQuery<long>($"SELECT nextval('reservation_ids') AS \"Value\"").Single()}";
+    }
+
     public void Save(Reservation reservation)
     {
-        db.Reservations.Add(new ReservationRow
+        var entry = db.Reservations.Add(new ReservationRow
         {
             Id = reservation.Id,
             GuestName = reservation.Guest.Name,
@@ -56,8 +66,21 @@ public class PostgresReservationStore(ReservationsDb db, IReadOnlyList<Room> roo
             CheckOut = reservation.Stay.CheckOut,
             Status = reservation.Status.ToString(),
         });
+        try
+        {
         db.SaveChanges(); // INSERT now: a second R101 is refused here
+        }
+        catch(DbUpdateException error) when (IsOverlapRefusal(error))
+        {
+            entry.State = EntityState.Detached;
+            throw new OverlapRejectedException($"{reservation.Room.Number} already has a confirmed reservation for these nights.");
+        }
     }
+
+    // A duplicate id, or anything else, is a real fault and must not be read as a double booking.
+    private static bool IsOverlapRefusal(DbUpdateException error) =>
+        error.InnerException is PostgresException { SqlState: ExclusionViolation } postgres
+        && postgres.ConstraintName == NoOverlapConstraint;
 
     public Reservation? Find(string id)
     {

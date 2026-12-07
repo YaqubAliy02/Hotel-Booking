@@ -42,6 +42,12 @@ public class CountingReservationStore(IReservationStore store, Stats stats) : IR
         return store.HasOverlap(room, stay);
     }
 
+    public string NextReservationId()
+    {
+        stats.AddDatabaseQuery();
+        return store.NextReservationId();
+    }
+
     public void Save(Reservation reservation)
     {
         stats.AddDatabaseQuery();
