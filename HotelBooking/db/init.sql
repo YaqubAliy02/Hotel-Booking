@@ -40,3 +40,11 @@ CREATE TABLE room_booking_guard (
 );
 
 INSERT INTO room_booking_guard (room) VALUES ('R7'), ('R8');
+
+CREATE TABLE idempotency_keys
+(
+    key text PRIMARY KEY,
+    request_hash text NOT NULL,
+    reservation_id text,
+    created_at timestamptz NOT NULL DEFAULT now()
+);

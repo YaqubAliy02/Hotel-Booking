@@ -187,3 +187,9 @@ waits for it, it is one stage, it needs a limit, and it shares no mutable state 
   the email out of the request and still has a limit.
 - It still cannot survive the process dying: `kill -9` or a crash loses every queued confirmation without a trace
   (the transactional outbox, P17, fixes that).
+
+# P11 design notes
+
+The test sends the same booking twice with `Idempotency-Key: k-7f3a` and expects 201 twice with the same body and one reservation; today the retry gets 409 Unavailable for Maya's own room.
+
+A duplicate-key error (23505) on the idempotency key now means "this request was handled before": the server books nothing and answers 201 with the reservation stored under the key.

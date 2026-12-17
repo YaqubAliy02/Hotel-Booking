@@ -19,21 +19,36 @@ public class ReservationRow
 }
 
 // The tables the Reservations module owns.
+// The tables the Reservations module owns.
 public class ReservationsDb(DbContextOptions<ReservationsDb> options) : DbContext(options)
 {
     public DbSet<ReservationRow> Reservations => Set<ReservationRow>();
+    public DbSet<IdempotencyKeyRow> IdempotencyKeys => Set<IdempotencyKeyRow>();
 
-    protected override void OnModelCreating(ModelBuilder model) => model.Entity<ReservationRow>(table =>
+    protected override void OnModelCreating(ModelBuilder model)
     {
-        table.ToTable("reservations");
-        table.Property(row => row.Id).HasColumnName("id");
-        table.Property(row => row.GuestName).HasColumnName("guest_name");
-        table.Property(row => row.GuestEmail).HasColumnName("guest_email");
-        table.Property(row => row.Room).HasColumnName("room");
-        table.Property(row => row.CheckIn).HasColumnName("check_in");
-        table.Property(row => row.CheckOut).HasColumnName("check_out");
-        table.Property(row => row.Status).HasColumnName("status");
-    });
+        model.Entity<ReservationRow>(table =>
+        {
+            table.ToTable("reservations");
+            table.Property(row => row.Id).HasColumnName("id");
+            table.Property(row => row.GuestName).HasColumnName("guest_name");
+            table.Property(row => row.GuestEmail).HasColumnName("guest_email");
+            table.Property(row => row.Room).HasColumnName("room");
+            table.Property(row => row.CheckIn).HasColumnName("check_in");
+            table.Property(row => row.CheckOut).HasColumnName("check_out");
+            table.Property(row => row.Status).HasColumnName("status");
+        });
+
+        // P11: the idempotency keys live in the same DbContext, so they share the booking's transaction.
+        model.Entity<IdempotencyKeyRow>(table =>
+        {
+            table.ToTable("idempotency_keys");
+            table.HasKey(row => row.Key);
+            table.Property(row => row.Key).HasColumnName("key");
+            table.Property(row => row.RequestHash).HasColumnName("request_hash");
+            table.Property(row => row.ReservationId).HasColumnName("reservation_id");
+        });
+    }
 }
 
 // Keeps reservations in PostgreSQL. Program.cs creates one per request (a unit of work): it remembers

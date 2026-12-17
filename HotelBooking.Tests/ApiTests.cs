@@ -44,7 +44,8 @@ public class ApiTests
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         var app = builder.Build();
-        HotelApi.Map(app, Rooms, work => work(service), stats, new AvailabilityCache(new InMemoryKeyValueStore())); // a list in memory has nothing to save at the end of a request
+        var keys = new InMemoryIdempotencyStore(); // one store for the whole test, as one table serves a whole run
+        HotelApi.Map(app, Rooms, work => work(service, keys), stats, new AvailabilityCache(new InMemoryKeyValueStore())); // a list in memory has nothing to save at the end of a request
         await app.StartAsync();
 
         return (app.GetTestClient(), store);
@@ -145,4 +146,89 @@ public class ApiTests
         Assert.Equal(1, store.CountConfirmed(Rooms[0], stay));
     }
 
+    private static HttpRequestMessage Booking(string key, object body)
+    {
+        return new(HttpMethod.Post, "/reservations")
+        {
+            Content = JsonContent.Create(body),
+            Headers = { { "Idempotency-Key", key } },
+        };
+    }
+
+    [Fact]
+    public async Task The_same_key_twice_makes_one_booking_and_returns_the_same_id()
+    {
+        var (client, store) = await NewClientWithStore();
+
+        var first = await client.SendAsync(Booking("k-7f3a", Maya));
+        var retry = await client.SendAsync(Booking("k-7f3a", Maya));
+
+        Assert.Equal(HttpStatusCode.Created, first.StatusCode);
+        Assert.Equal(HttpStatusCode.Created, retry.StatusCode);
+        Assert.Equal(await first.Content.ReadAsStringAsync(), await retry.Content.ReadAsStringAsync());
+        Assert.Equal(1, store.Count);
+    }
+
+    [Fact]
+    public async Task The_same_key_for_a_different_request_answers_422()
+    {
+        var (client, store) = await NewClientWithStore();
+        var mayaInR8 = new { guestName = "Maya", guestEmail = "maya@example.com", room = "R8", checkIn = "2026-11-12", checkOut = "2026-11-14" };
+
+        var first = await client.SendAsync(Booking("k-7f3a", Maya));
+        var reused = await client.SendAsync(Booking("k-7f3a", mayaInR8));
+
+        Assert.Equal(HttpStatusCode.Created, first.StatusCode);
+        Assert.Equal((HttpStatusCode)422, reused.StatusCode);
+        Assert.Equal("IdempotencyKeyReused", await Title(reused));
+        Assert.Equal(1, store.Count); // nothing was booked for R8
+    }
+
+    [Fact]
+    public void The_retry_helper_stops_at_its_deadline()
+    {
+        var attempts = 0;
+        var slept = 0;
+        var clock = 0L;
+
+        // Always fails, so only the deadline can end this. The waits are fixed at the ceiling and
+        // the sleeping is counted rather than done, so the test is fast and its result is exact.
+        // The clock is fake too: sleeping moves it on, and the attempts here take no time.
+        var failure = Assert.Throws<InvalidOperationException>(() => Retry.WithBackoff<string>(
+            () => { attempts++; throw new InvalidOperationException("the server never answered"); },
+            deadlineMs: 1000, wait: ceiling => ceiling, sleep: ms => { slept += ms; clock += ms; }, now: () => clock));
+
+        Assert.Equal("the server never answered", failure.Message);
+        Assert.Equal(4, attempts);  // waits of 100, 200, 400 fit in 1000 ms; the 800 after the fourth does not
+        Assert.Equal(700, slept);   // 100 + 200 + 400, and then it stopped
+
+        // Now each attempt takes 300 ms to fail: the deadline must count the attempts too.
+        attempts = 0;
+        slept = 0;
+        clock = 0;
+        Assert.Throws<InvalidOperationException>(() => Retry.WithBackoff<string>(
+            () => { attempts++; clock += 300; throw new InvalidOperationException("the server never answered"); },
+            deadlineMs: 1000, wait: ceiling => ceiling, sleep: ms => { slept += ms; clock += ms; }, now: () => clock));
+
+        Assert.Equal(3, attempts);  // ends at 300, 700, 1200; at 1200 the 400 ms wait would pass 1000 ms
+        Assert.Equal(300, slept);   // 100 + 200, and then it stopped
+    }
+
+    [Fact]
+    public async Task A_refused_booking_leaves_no_key_behind()
+    {
+        var (client, store) = await NewClientWithStore();
+
+        // Maya has R7; Omar's overlapping booking is refused, so his key must not stay behind.
+        Assert.Equal(HttpStatusCode.Created, (await client.SendAsync(Booking("k-maya", Maya))).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await client.SendAsync(Booking("k-omar", Omar))).StatusCode);
+
+        // The room becomes free, and Omar retries with the SAME key: it must book, not answer from a stale key.
+        Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync("/reservations/R101")).StatusCode);
+        var retry = await client.SendAsync(Booking("k-omar", Omar));
+
+        Assert.Equal(HttpStatusCode.Created, retry.StatusCode);
+        Assert.Equal("""{"id":"R102","status":"Confirmed","notificationFailed":false}""", await retry.Content.ReadAsStringAsync());
+        Assert.Equal(2, store.Count);
+    }
 }

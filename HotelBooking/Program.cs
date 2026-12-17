@@ -28,8 +28,6 @@ else RunApi();
 
 void RunApi()
 {
-    // The wiring for the web app: PostgreSQL and Redis from docker-compose.yml
-    // (HOTEL_DB_PORT and HOTEL_REDIS_PORT only if 5432 or 6379 is taken).
     var builder = WebApplication.CreateBuilder(args);
     var connection = $"Host=localhost;Port={Environment.GetEnvironmentVariable("HOTEL_DB_PORT") ?? "5432"};Database=hotel;Username=hotel;Password=hotel";
     builder.Services.AddDbContextFactory<RoomsDb>(options => options.UseNpgsql(connection));
@@ -54,13 +52,20 @@ void RunApi()
     // Step 1 widens the gap between the check and the save, so the race happens on every run.
     var slowStepMs = int.Parse(Environment.GetEnvironmentVariable("HOTEL_SLOW_STEP") ?? "0") * 1000;
 
-    // One request: a fresh store over its own DbContext, counted for GET /stats; save what changed at the end.
-    IResult UnitOfWork(Func<BookingService, IResult> work)
+    // One request: a fresh store over its own DbContext, counted for GET /stats; save what changed
+    // at the end. P11 wraps it in one transaction, shared by the reservations and the idempotency
+    // keys, and commits only when the request succeeded - so a refused booking leaves no key
+    // behind, and a crash midway leaves neither the key nor the booking.
+    IResult UnitOfWork(Func<BookingService, IIdempotencyStore, IResult> work)
     {
         using var db = databases.CreateDbContext();
+        using var transaction = db.Database.BeginTransaction();
         var store = new PostgresReservationStore(db, rooms);
-        var result = work(new BookingService(rooms, new CountingReservationStore(store, stats), notifications, slowStepMs));
+        var keys = new PostgresIdempotencyStore(db);
+        var result = work(new BookingService(rooms, new CountingReservationStore(store, stats), notifications, slowStepMs), keys);
         store.SaveChanges();
+        if (result is IStatusCodeHttpResult { StatusCode: >= 200 and < 300 }) transaction.Commit();
+        else transaction.Rollback();
         return result;
     }
 
